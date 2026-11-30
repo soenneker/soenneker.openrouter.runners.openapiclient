@@ -5,10 +5,8 @@ using Soenneker.Git.Util.Abstract;
 using Soenneker.OpenRouter.Runners.OpenApiClient.Utils.Abstract;
 using Soenneker.Utils.Dotnet.Abstract;
 using Soenneker.Utils.Environment;
-using Soenneker.Utils.Process.Abstract;
 using System;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Extensions.ValueTask;
@@ -18,6 +16,7 @@ using Soenneker.Utils.Directory.Abstract;
 using Soenneker.Utils.File.Abstract;
 using Soenneker.Utils.File.Download.Abstract;
 using System.Collections.Generic;
+using Soenneker.Utils.Yaml.Abstract;
 
 namespace Soenneker.OpenRouter.Runners.OpenApiClient.Utils;
 
@@ -31,14 +30,16 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
     private readonly IKiotaUtil _kiotaUtil;
     private readonly IOpenApiFixer _openApiFixer;
     private readonly IFileDownloadUtil _fileDownloadUtil;
+    private readonly IYamlUtil _yamlUtil;
     private readonly IFileUtil _fileUtil;
     private readonly IDirectoryUtil _directoryUtil;
 
     public FileOperationsUtil(ILogger<FileOperationsUtil> logger, IConfiguration configuration, IGitUtil gitUtil, IDotnetUtil dotnetUtil,
-        IFileDownloadUtil fileDownloadUtil, IFileUtil fileUtil, IDirectoryUtil directoryUtil, IKiotaUtil kiotaUtil, IOpenApiFixer openApiFixer)
+        IFileDownloadUtil fileDownloadUtil, IFileUtil fileUtil, IDirectoryUtil directoryUtil, IKiotaUtil kiotaUtil, IOpenApiFixer openApiFixer, IYamlUtil yamlUtil)
     {
         _logger = logger;
         _configuration = configuration;
+        _yamlUtil = yamlUtil;
         _gitUtil = gitUtil;
         _dotnetUtil = dotnetUtil;
         _kiotaUtil = kiotaUtil;
@@ -56,14 +57,22 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
         string fixedFilePath = Path.Combine(gitDirectory, "fixed.json");
 
-        await _fileUtil.DeleteIfExists(targetFilePath, cancellationToken: cancellationToken);
+        string openApiDocumentUrl = _configuration["OpenRouter:ClientGenerationUrl"] ??
+                                    "https://raw.githubusercontent.com/OpenRouterTeam/docs/main/openapi/openapi.yaml";
+        string extension = Path.GetExtension(new Uri(openApiDocumentUrl).AbsolutePath);
+        bool isYaml = extension.Equals(".yaml", StringComparison.OrdinalIgnoreCase) || extension.Equals(".yml", StringComparison.OrdinalIgnoreCase);
+        string downloadPath = isYaml ? Path.Combine(gitDirectory, "openapi.yaml") : targetFilePath;
 
-        string openApiDocumentUrl = _configuration["OpenRouter:ClientGenerationUrl"] ?? "https://openrouter.ai/openapi.json";
+        string filePath = await _fileDownloadUtil.DownloadWithRetry(openApiDocumentUrl, downloadPath, maxRetryAttempts: 3, cancellationToken: cancellationToken)
+                          ?? throw new IOException("Could not download the OpenRouter OpenAPI document.");
 
-        string? filePath = await _fileDownloadUtil.Download(openApiDocumentUrl,
-            targetFilePath, fileExtension: ".json", cancellationToken: cancellationToken);
+        if (isYaml)
+        {
+            await _yamlUtil.SaveAsJson(filePath, targetFilePath, cancellationToken: cancellationToken);
+            await _fileUtil.Delete(filePath, cancellationToken: cancellationToken);
+        }
+
         await _openApiFixer.Fix(targetFilePath, fixedFilePath, cancellationToken);
-
 
         await _kiotaUtil.EnsureInstalled(cancellationToken);
 
